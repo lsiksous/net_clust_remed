@@ -1,0 +1,83 @@
+#+TITLE: Harmonisation des nœuds CDP — Résumé exécutif
+#+DATE: 2026-04-30
+#+AUTHOR: Laurent Siksous
+#+OPTIONS: toc:t num:t
+
+* Contexte
+
+Les clusters CDP de CA-TS ont accumulé de la dérive au fil du temps :
+- Des packages manquants ou en versions différentes d'un nœud à l'autre
+- Des outils système absents sur certains nœuds (resolvectl, nmcli, netstat…)
+- Des configurations réseau divergentes (netplan, systemd-resolved, DNS, NTP, /etc/hosts)
+- Des paramètres kernel (sysctl) incohérents
+- Des parcels Cloudera et versions Java non alignées
+
+Cette dérive rend les interventions et le fonctionnement notamment de résolution DNS imprévisibles et le provisioning de nouveaux nœuds non reproductible.
+
+* Objectif
+
+Remettre tous les nœuds dans un état convergent et maintenir cette cohérence via des playbooks Ansible idempotents, utilisables aussi bien pour :
+- Corriger les nœuds existants
+- Provisionner de nouveaux nœuds identiques
+
+* Approche
+
+Pipeline en quatre phases :
+
+| Phase         | Outil                    | Résultat                                      |
+|---------------+--------------------------+-----------------------------------------------|
+| *Collecte*    | =collect_audit.sh=       | Snapshot JSON de chaque nœud (fichiers, pas outils) |
+| *Analyse*     | =analyze_drift.py=       | Rapport de dérive : écarts packages, réseau, kernel, outils, Cloudera |
+| *Chronologie* | =timeline.py=            | Lineage de la dérive : quand, où, dans quel ordre |
+| *Remédiation* | =generate_playbooks.py=  | Playbooks Ansible générés automatiquement     |
+
+Points clés :
+- La collecte lit les fichiers de config directement (=/etc/netplan=, =/etc/systemd/resolved.conf=, etc.) — pas de dépendance aux outils qui pourraient manquer
+- Un inventaire des outils attendus est dressé par nœud : les absences deviennent elles-mêmes un item de dérive
+- Le baseline est soit le nœud de référence (=--baseline=), soit la valeur majoritaire du cluster
+
+* Rôles Ansible générés
+
+| Rôle        | Périmètre                                                |
+|-------------+----------------------------------------------------------|
+| *tools*     | Installe les outils système manquants (net-tools, iproute2, chrony…) |
+| *network*   | Converge DNS, NTP, /etc/hosts, netplan, resolved         |
+| *packages*  | Pin les versions de packages au baseline                  |
+| *kernel*    | Applique les paramètres sysctl attendus                   |
+| *cloudera*  | Vérifie Java et les parcels Cloudera                      |
+
+Le rôle =tools= s'exécute en premier pour garantir que les outils nécessaires sont disponibles avant les autres rôles.
+
+* Livrables
+
+- =inventory/hosts.ini= — inventaire des nœuds
+- =scripts/= — les quatre scripts du pipeline
+- =audits/= — snapshots horodatés (un JSON par nœud)
+- =playbooks/= — rôles Ansible générés, prêts à exécuter
+
+* Chronologie de la dérive
+
+Le script =timeline.py= reconstruit le lineage complet de la dérive en croisant trois sources :
+
+1. *Logs dpkg/apt* (=/var/log/dpkg.log*=, =/var/log/apt/history.log*=)
+   - Chaque install, upgrade et remove est horodaté
+   - Les logs rotatés (=.gz=) sont inclus pour remonter sur plusieurs mois
+
+2. *Timestamps des fichiers de configuration* (=stat mtime=)
+   - =/etc/nsswitch.conf=, =/etc/resolv.conf=, =/etc/hosts=, =/etc/netplan/*.yaml=
+   - =/etc/systemd/resolved.conf=, =/etc/chrony/chrony.conf=, =/etc/systemd/timesyncd.conf=
+   - =/etc/network/interfaces=, =/etc/sysctl.conf=
+   - =/etc/cloudera-scm-agent/config.ini=
+   - =/etc/apt/sources.list=, =/etc/apt/sources.list.d/*.list=
+
+3. *Croisement inter-nœuds*
+   - Détection des rollouts partiels : un changement appliqué sur certains nœuds mais pas d'autres
+   - Détection des écarts de version : tous les nœuds touchés mais avec des résultats différents
+   - Détection des fichiers de config modifiés à des dates différentes selon les nœuds
+
+Le rapport produit une frise chronologique unifiée qui permet d'identifier :
+- La date exacte d'apparition de chaque dérive
+- Le nœud d'origine (premier à diverger)
+- La corrélation entre modifications de packages et modifications de config
+- Les filtres =--since= et =--packages= permettent de cibler l'analyse
+
